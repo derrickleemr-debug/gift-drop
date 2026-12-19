@@ -55,10 +55,20 @@ const SKINS = [
 const skinById = id => SKINS.find(s => s.id === id) || SKINS[0];
 const skinBody = sk => sk.hue < 0 ? `hsl(${(S.t * 90) % 360},75%,55%)` : sk.body;
 
-// ---------- sound (synthesized, no files) ----------
+// ---------- sound ----------
+// Synthesized in code. The Playgama build plays the same sounds from recorded mp3 files instead
+// (Playgama rejects code-generated sound): see SFX_COUNT and tools/sfx.html.
 let adActive = false;
+// files that ship next to game.js (src/ while developing, the build folder after build.mjs)
+const ASSET_BASE = (document.currentScript && document.currentScript.src) || location.href;
+// background music: "Joy to the World", US Air Force Band Concert Band (public domain, US government work,
+// Wikimedia Commons), one verse cut to a 28.7 s loop
+const MUSIC_FILE = 'joy-to-the-world.mp3', MUSIC_VOL = 0.25;
+
 const Sound = {
   ac: null, master: null,
+  music: null, musicSrc: null, musicGain: null, musicStart: 0,   // music: decoded loop
+  useFiles: false, files: null,   // files: name -> AudioBuffer
   unlock() {
     if (this.ac) { if (this.ac.state === 'suspended') this.ac.resume(); return; }
     try {
@@ -66,9 +76,62 @@ const Sound = {
       this.master = this.ac.createGain();
       this.master.connect(this.ac.destination);
       this.apply();
+      this.loadFiles();
+      this.loadMusic();
     } catch (e) { this.ac = null; }
   },
-  silent() { return save.muted || adActive || Portal.portalMuted; },
+  loadFiles() {
+    if (!this.useFiles || !this.ac || this.files) return;
+    this.files = {};
+    for (const name of sfxFileNames()) {
+      fetch(`sfx/${name}.mp3`).then(r => r.arrayBuffer())
+        .then(b => new Promise((ok, bad) => this.ac.decodeAudioData(b, ok, bad)))
+        .then(buf => { this.files[name] = buf; })
+        .catch(e => console.warn('[sound] missing', name, e));
+    }
+  },
+  loadMusic() {
+    fetch(new URL(MUSIC_FILE, ASSET_BASE)).then(r => { if (!r.ok) throw new Error(r.status); return r.arrayBuffer(); })
+      .then(b => new Promise((ok, bad) => this.ac.decodeAudioData(b, ok, bad)))
+      .then(buf => {
+        // mp3 decoders may add a little silence in front: loop from the first real sample
+        const d = buf.getChannelData(0);
+        let i = 0;
+        while (i < d.length && Math.abs(d[i]) < 1e-4) i++;
+        this.musicStart = Math.min(i / buf.sampleRate, 0.1);
+        this.music = buf;
+      })
+      .catch(e => console.warn('[sound] music missing', e));
+  },
+  // music plays during a round; it goes quiet with everything else through the master gain
+  startMusic() {
+    if (!this.music || this.musicSrc) return;
+    const t = this.ac.currentTime, s = this.ac.createBufferSource(), g = this.ac.createGain();
+    s.buffer = this.music; s.loop = true;
+    s.loopStart = this.musicStart; s.loopEnd = this.music.duration;
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(MUSIC_VOL, t + 0.6);
+    s.connect(g); g.connect(this.master);
+    s.start(t, this.musicStart);
+    this.musicSrc = s; this.musicGain = g;
+  },
+  stopMusic(fade = 0.8) {
+    const s = this.musicSrc, g = this.musicGain;
+    if (!s) return;
+    this.musicSrc = null; this.musicGain = null;
+    const t = this.ac.currentTime;
+    g.gain.cancelScheduledValues(t);
+    g.gain.setValueAtTime(Math.max(g.gain.value, 0.0001), t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + fade);
+    s.stop(t + fade + 0.05);
+  },
+  sample(name) {
+    const b = this.files && this.files[name];
+    if (!b || this.silent()) return;
+    const s = this.ac.createBufferSource();
+    s.buffer = b; s.connect(this.master); s.start();
+  },
+  silent() { return save.muted || adActive || Portal.portalMuted || Portal.platformPaused || document.hidden; },
   apply() { if (this.master) this.master.gain.value = this.silent() ? 0 : 0.5; },
   tone(f, dur = 0.12, type = 'sine', vol = 0.3, f2 = 0, delay = 0) {
     if (!this.ac || this.silent()) return;
@@ -90,10 +153,11 @@ const Sound = {
 };
 const SCALE = [0, 2, 4, 7, 9, 12, 14, 16, 19, 21, 24];
 const note = n => 523 * Math.pow(2, SCALE[Math.min(n, SCALE.length - 1)] / 12);
-const sfx = {
+// Each recipe takes a variant index i (0 .. SFX_COUNT[name]-1); sfxPick maps a game value to it.
+const synth = {
   drop: () => Sound.tone(700, 0.18, 'triangle', 0.14, 320),
-  deliver: n => Sound.bell(note(n % 5)),
-  perfect: n => { Sound.bell(note(n)); Sound.bell(note(n) * 1.5, 0.18, 0.08); },
+  deliver: i => Sound.bell(note(i)),
+  perfect: i => { Sound.bell(note(i)); Sound.bell(note(i) * 1.5, 0.18, 0.08); },
   golden: () => [0, 2, 4, 7].forEach((s, i) => Sound.bell(note(s), 0.2, i * 0.07)),
   miss: () => Sound.tone(150, 0.22, 'square', 0.12, 80),
   hurt: () => Sound.tone(300, 0.35, 'sawtooth', 0.16, 110),
@@ -103,6 +167,16 @@ const sfx = {
   buy: () => [660, 990, 1320].forEach((f, i) => Sound.tone(f, i === 2 ? 0.16 : 0.08, 'square', 0.11, 0, i * 0.08)),
   nope: () => Sound.tone(180, 0.15, 'square', 0.12),
 };
+const SFX_COUNT = { deliver: 5, perfect: SCALE.length };   // others: 1
+const sfxPick = { deliver: n => n % 5, perfect: n => Math.min(n, SCALE.length - 1) };
+const sfxFileNames = () => Object.keys(synth).flatMap(k => Array.from({ length: SFX_COUNT[k] || 1 }, (_, i) => k + i));
+const sfx = {};
+for (const name of Object.keys(synth)) {
+  sfx[name] = (n = 0) => {
+    const i = sfxPick[name] ? sfxPick[name](n) : 0;
+    if (Sound.useFiles) Sound.sample(name + i); else synth[name](i);
+  };
+}
 
 // ---------- scenery ----------
 const bgStars = Array.from({ length: 110 }, () => ({ x: Math.random(), y: Math.random() * 520, s: Math.random() < 0.15 ? 2.2 : 1.2, tw: rand(0, 6.28) }));
@@ -255,6 +329,7 @@ function missGift(g) {
 
 function die() {
   S.mode = 'dead'; S.deadT = 0; S.shake = 0.45;
+  Sound.stopMusic();
   sfx.die();
   Portal.gameplayStop();
   save.runs++;
@@ -317,6 +392,7 @@ function update(dt) {
 
   // a house that slides behind the sleigh without a gift costs a heart
   if (S.mode === 'play') {
+    Sound.startMusic();   // no-op until the file has loaded, or while it already plays
     for (const h of S.houses) {
       if (!h.delivered && !h.penalized && h.chim.x + h.chim.w / 2 < sleighX() - 30) {
         h.penalized = true;
@@ -813,6 +889,9 @@ function toLogical(e) {
 canvas.addEventListener('pointerdown', e => {
   e.preventDefault();
   Sound.unlock();
+  // A tap can only reach the game when nothing covers it, so a platform pause still on now
+  // was left behind (seen in Playgama's QA tool): clear it rather than stay frozen.
+  if (Portal.platformPaused && !adActive) { Portal.platformPaused = false; Sound.apply(); }
   if (adActive || S.busy) return;
   const p = toLogical(e);
   for (const b of buttons) {
@@ -822,8 +901,8 @@ canvas.addEventListener('pointerdown', e => {
 });
 window.addEventListener('keydown', e => {
   if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Enter'].includes(e.code)) e.preventDefault();
-  if (e.repeat || adActive || S.busy) return;
-  if (S.mode === 'shop') { if (e.code === 'Escape') closeShop(); return; }
+  if (e.repeat || adActive || S.busy || Portal.platformPaused) return;
+  if (S.mode === 'shop') return;   // the shop closes with its Back button (no Esc: portals use it)
   if (e.code === 'Space' || e.code === 'Enter' || e.code === 'ArrowDown') { Sound.unlock(); press(); }
 });
 window.addEventListener('contextmenu', e => e.preventDefault());
@@ -832,6 +911,8 @@ window.addEventListener('contextmenu', e => e.preventDefault());
 Portal.onAdStart = () => { adActive = true; Sound.apply(); };
 Portal.onAdEnd = () => { adActive = false; Sound.apply(); };
 Portal.onMuteChange = () => Sound.apply();
+Portal.onPause = () => Sound.apply();
+document.addEventListener('visibilitychange', () => Sound.apply());
 
 newRun();
 let last = performance.now();
@@ -839,19 +920,20 @@ function frame(now) {
   const dt = Math.min((now - last) / 1000, 1 / 20);
   last = now;
   if (!window.__manual) {   // tools/media.html drives update/render itself when recording
-    if (!adActive && !document.hidden) update(dt);
+    if (!adActive && !document.hidden && !Portal.platformPaused) update(dt);
     render();
   }
   requestAnimationFrame(frame);
 }
 requestAnimationFrame(frame);
 
-Portal.init().then(() => {
+Portal.init([SAVE_KEY]).then(() => {
+  if (Portal.kind === 'playgama') { Sound.useFiles = true; Sound.loadFiles(); }
   loadSave();
   Sound.apply();
   Portal.loadingFinished();
 });
 
 // test hook for automated checks
-window.__gift = { S, press, drop, save, update, render, doContinue, doRetry, openShop, pickSkin, SKINS, newRun, resize, nextHouse, wouldHit, landingX, sleighX };
+window.__gift = { Sound, synth, sfxFileNames, S, press, drop, save, update, render, doContinue, doRetry, openShop, pickSkin, SKINS, newRun, resize, nextHouse, wouldHit, landingX, sleighX };
 })();
